@@ -414,6 +414,7 @@
   const HISTORY_MAX = 3;
   const IMAGE_TIMEOUT_MS = 90000;   // Pollinations 이미지 대기 한도
   const GEMINI_TIMEOUT_MS = 60000;  // Gemini 응답 대기 한도
+  const IMAGE_MIN_GAP_MS = 46000;   // Pollinations 무료 한도: IP당 45초에 1장
 
   // 칩 그룹 정의 (en: Gemini에게 넘길 영어 힌트)
   const GROUPS = [
@@ -914,7 +915,7 @@
         h('span', { class: 'no', text: `#${i + 1}` }), img, h('div', { class: 'sk' }), overlay);
       const saveBtn = h('button', { class: 'btn block', type: 'button', disabled: true, text: '⬇️ 이미지 저장', onclick: () => saveSlot(i) });
       grid.append(h('div', { class: 'slot' }, frame, saveBtn));
-      return { seed, url: '', status: 'wait', blob: null, objUrl: '', ctrl: null, img, overlay, frame, saveBtn };
+      return { seed, url: '', status: 'wait', blob: null, objUrl: '', ctrl: null, retried402: false, img, overlay, frame, saveBtn };
     });
     body.append(h('div', { class: 'card' },
       h('div', { class: 'label' }, h('span', { text: '🖼️ 스틸컷 미리보기' }), h('span', { class: 'hint', text: `${ratio.w}×${ratio.h}` })),
@@ -974,13 +975,42 @@
     }
   }
 
+  let lastImageReqAt = 0; // 직전 Pollinations 요청 시각 (무료 한도 간격 계산)
+
   async function loadSlotsSequential(runId) {
-    // Pollinations 익명 사용 시 동시 요청 제한이 있어 한 장씩 순서대로 요청
+    // Pollinations 무료는 IP당 45초에 1장까지만 허용 → 한 장씩, 45초 간격을 지켜 요청
     for (let i = 0; i < state.slots.length; i++) {
       if (runId !== state.runId) return;
-      if (state.slots[i].status === 'done') continue;
+      const s = state.slots[i];
+      if (!s || s.status === 'done') continue;
+      const waitMs = lastImageReqAt + IMAGE_MIN_GAP_MS - Date.now();
+      if (waitMs > 0) {
+        s.status = 'wait';
+        await waitFreeSlot(s, waitMs, runId);
+        if (runId !== state.runId) return;
+      }
       await loadSlot(i, runId);
     }
+  }
+
+  // 무료 한도 대기 시간을 슬롯 위에 남은 초로 보여 준다
+  function waitFreeSlot(s, ms, runId) {
+    return new Promise((resolve) => {
+      const end = Date.now() + ms;
+      const tick = () => {
+        if (runId !== state.runId) return resolve();
+        const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+        if (left <= 0) return resolve();
+        s.overlay.textContent = '';
+        s.overlay.append(
+          h('span', { text: '⏳ 무료 한도 대기' }),
+          h('span', { style: 'font-size:11.5px', text: `${left}초 뒤에 그려요` }),
+          h('span', { style: 'font-size:11.5px', text: '무료는 45초에 1장까지' }),
+        );
+        setTimeout(tick, 500);
+      };
+      tick();
+    });
   }
 
   function setImgSrc(img, src, timeoutMs) {
@@ -1009,9 +1039,13 @@
 
     try {
       // 1차: fetch로 받아 Blob 보관 (저장 버튼에서 바로 사용)
+      lastImageReqAt = Date.now();
       const res = await fetch(s.url, { signal: ctrl.signal });
       if (!res.ok) {
-        const err = new Error('http'); err.status = res.status; throw err;
+        const err = new Error('http'); err.status = res.status;
+        const ra = Number(res.headers.get('retry-after'));
+        if (ra > 0) err.retryAfter = ra;
+        throw err;
       }
       const blob = await res.blob();
       if (!/^image\//.test(blob.type)) throw new Error('not image');
@@ -1023,9 +1057,19 @@
       s.status = 'done';
     } catch (e) {
       if (stale()) return;
-      if (e.status) {
+      if (e.status === 402 && !s.retried402) {
+        // 무료 한도(IP당 45초에 1장) — 남은 시간만큼 기다렸다가 한 번만 자동 재시도
+        s.retried402 = true;
+        s.status = 'wait';
+        updateSlotUI(s);
+        await waitFreeSlot(s, Math.min((e.retryAfter || 45) * 1000, 60000), runId);
+        if (stale()) return;
+        return loadSlot(i, runId);
+      } else if (e.status) {
         s.status = 'error';
-        s.errMsg = e.status === 429 ? '요청이 몰렸어요. 잠시 후 재시도해 주세요' : `서버 오류 (HTTP ${e.status})`;
+        s.errMsg = e.status === 402 ? '무료 한도(45초에 1장)에 걸렸어요. 잠시 후 재시도해 주세요'
+          : e.status === 429 ? '요청이 몰렸어요. 잠시 후 재시도해 주세요'
+          : `서버 오류 (HTTP ${e.status})`;
       } else if (ctrl.signal.aborted) {
         s.status = 'error';
         s.errMsg = '시간이 초과됐어요';
